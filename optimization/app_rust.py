@@ -1,5 +1,6 @@
-# app_rust.py — the Rust swarm: each worker has the LLM write lib.rs, compiles it with
-# maturin in-container, and scores it (differential gate + benchmark) vs the Python reference.
+# app_rust.py — the Rust swarm: the LLM writes N lib.rs candidates (called locally), then one
+# Modal container per candidate compiles it and scores it (differential gate + benchmark) vs the
+# Python reference. The fastest candidates then race the champion head to head in one container.
 #
 # The target is described by a TargetSpec, so the same swarm ports any function:
 #   uv run modal run optimization/app_rust.py::evolve_rust          # default toy target
@@ -7,18 +8,22 @@
 #       # port the top function Swarm A (analyze.py) selected
 #   N_PER_ROUND=1 MAX_ROUNDS=1 uv run modal run optimization/app_rust.py::evolve_rust   # 1-container de-risk
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import partial
 
 import modal
 
-# target_spec.py lives at the repo root; append it (not prepend) so the local `mutate`
-# import below still resolves to optimization/mutate.py.
+# target_spec.py lives at the repo root.
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
 from target_spec import TargetSpec, SOLVE_RUST_SIGNATURE, select_portable_candidate
-from mutate import SEED_RUST
 
 app = modal.App("rustforge-swarm")
 
@@ -33,19 +38,16 @@ rust_image = (
     )
     .env({"PATH": "/root/.cargo/bin:/usr/local/bin:/usr/bin:/bin", "CARGO_HOME": "/root/.cargo"})
     .run_commands("python -m ensurepip --upgrade")          # ensure `python -m pip` exists for wheel install
-    .uv_pip_install("numpy", "litellm", "python-dotenv", "maturin")
+    .uv_pip_install("numpy", "maturin")
     .add_local_file("target_spec.py", "/root/target_spec.py", copy=True)   # the shared target abstraction
-    .add_local_file("optimization/mutate.py", "/root/mutate.py", copy=True)
-    .add_local_file("optimization/program_rust.md", "/root/program_rust.md", copy=True)
     .add_local_dir("optimization/rust_solve", "/root/proj", copy=True)   # pre-baked cargo project
     # warm the cargo cache: compile pyo3+numpy once into the image (workers reuse it)
     .run_commands("cd /root/proj && maturin build --release --out /root/proj/dist --interpreter python3")
     # the shared, artifact-agnostic metric (held-out gate + multi-size regression + mem + stability).
-    # Added last so the expensive layers above stay cached when only this file changes.
+    # Added last so the expensive layers above stay cached when only these files change.
     .add_local_file("optimization/evaluate.py", "/root/evaluate.py", copy=True)
+    .add_local_file("optimization/sandbox.py", "/root/sandbox.py", copy=True)
 )
-
-secret = modal.Secret.from_dotenv()
 
 
 # ── The default target: the x*x+1 toy (reproduces the original hardcoded behavior) ──
@@ -148,84 +150,174 @@ def _load_spec() -> TargetSpec:
     return _demo_spec()
 
 
-# Runs in a FRESH subprocess per attempt (mirrors the local _validate.py design): loads the
-# just-built .so by path, then scores it with the SHARED evaluate() metric — the held-out
-# differential gate (gate 1) plus the multi-size regression sweep, memory, stability, and the
-# gated geomean. A new interpreter avoids two failure modes seen on Modal: (a) pip-installing
-# the wheel was silently ineffective; (b) re-importing a C-extension in a warm container
-# returns stale code.
-_EVAL_SCRIPT = r'''
-import os, sys, json, glob, importlib.util
-import numpy as np
-sys.path.insert(0, "/root")
-from target_spec import TargetSpec
-import evaluate as E
-spec = TargetSpec.from_json(os.environ["RF_SPEC"])
-ref = spec.load_oracle()
-libs = (glob.glob("/root/proj/target/release/lib%s.so" % spec.module_name)
-        + glob.glob("/root/proj/target/release/lib%s.dylib" % spec.module_name))
-if not libs:
-    print(json.dumps({"passed": False, "speedup": 0.0,
-        "error": "no built lib: " + str(os.listdir("/root/proj/target/release"))[:300],
-        "verdict": "build produced no library"})); sys.exit(0)
-loader = importlib.util.spec_from_file_location(spec.module_name, libs[0])
-mod = importlib.util.module_from_spec(loader); loader.loader.exec_module(mod)
-fn = getattr(mod, spec.fn_name)
-# Reuse the frozen, artifact-agnostic metric: oracle = the spec's reference; inputs are
-# harness-generated inside evaluate() with a seed unseen by the mutation model.
-res = E.evaluate(fn, reference=ref, sample_input=np.ones(8, dtype=np.float64))
-print(json.dumps(res, default=float))
-'''
+CRATE_DIR = "/root/proj"
+COMPILE_ERROR_LINES = 12
+COMPILE_ERROR_CHARS = 600
 
 
-@app.function(image=rust_image, cpu=4, secrets=[secret], timeout=900)
-def try_one_rust(spec_json: str, champion_src: str, history: str, temperature: float) -> dict:
-    """Swarm worker: LLM writes lib.rs -> cargo build -> (fresh subprocess) gate + benchmark."""
-    import json
-    import subprocess
+def _compile_error(stderr: str) -> str:
+    """The first compiler error block, which says what is wrong (the last line does not)."""
+    lines = stderr.strip().splitlines()
+    first = next((i for i, line in enumerate(lines) if line.startswith("error")), 0)
+    return "\n".join(lines[first:first + COMPILE_ERROR_LINES])[:COMPILE_ERROR_CHARS]
 
-    sys.path.insert(0, "/root")
-    from mutate import propose_rust
-    from target_spec import TargetSpec as _TargetSpec
 
-    spec = _TargetSpec.from_json(spec_json)
-    meta = {"model": os.environ.get("OPT_MODEL", "gpt-5.5"), "temperature": temperature}
-
-    # 1) LLM rewrites the Rust, in-container (prompt is built from the spec)
-    try:
-        src = propose_rust(champion_src, history, temperature, spec)
-    except Exception as e:
-        return {"passed": False, "speedup": 0.0, "error": "llm: " + repr(e), "src": "", **meta}
-    open("/root/proj/src/lib.rs", "w").write(src)
-
-    # 2) compile (incremental — pyo3/numpy already warm-built into the image's cargo cache)
-    build = subprocess.run(
-        ["cargo", "build", "--release", "--manifest-path", "/root/proj/Cargo.toml"],
-        capture_output=True, text=True, cwd="/root/proj",
-    )
+def _build(spec: TargetSpec, src: str, out_dir: str) -> tuple[str | None, str | None]:
+    """cargo build `src` (incremental: pyo3/numpy are warm in the image). Returns (lib, error)."""
+    with open(f"{CRATE_DIR}/src/lib.rs", "w") as f:
+        f.write(src)
+    build = subprocess.run(["cargo", "build", "--release"], capture_output=True, text=True, cwd=CRATE_DIR)
     if build.returncode != 0:
-        tail = (build.stderr.strip().splitlines() or ["compile failed"])[-1]
-        return {"passed": False, "speedup": 0.0, "error": "compile: " + tail[:300], "src": src, **meta}
+        return None, _compile_error(build.stderr)
+    os.makedirs(out_dir, exist_ok=True)
+    library = f"lib{spec.module_name}.so"
+    return shutil.copy(f"{CRATE_DIR}/target/release/{library}", f"{out_dir}/{library}"), None
 
-    # 3) load the freshly built .so + run gate + benchmark in a fresh interpreter
-    proc = subprocess.run(
-        [sys.executable, "-c", _EVAL_SCRIPT],
-        env={**os.environ, "RF_SPEC": spec_json}, capture_output=True, text=True,
-    )
-    line = (proc.stdout.strip().splitlines() or [""])[-1]
-    try:
-        res = json.loads(line)
-    except Exception:
-        return {"passed": False, "speedup": 0.0,
-                "error": ("eval failed: " + (proc.stderr or proc.stdout or "no output"))[:300],
-                "src": src, **meta}
-    res["src"] = src
-    res.update(meta)
-    return res
+
+@app.function(image=rust_image, cpu=4, timeout=900)
+def score_rust(spec_json: str, src: str) -> dict:
+    """Swarm worker: build one candidate, then gate and benchmark it.
+
+    Runs untrusted LLM-written code, so it is deliberately given no secrets.
+    """
+    import numpy as np
+
+    from evaluate import CandidateProcess, evaluate
+
+    spec = TargetSpec.from_json(spec_json)
+    with tempfile.TemporaryDirectory() as work_dir:
+        library, error = _build(spec, src, work_dir)
+        if error:
+            return {"passed": False, "speedup": 0.0, "error": "compile: " + error, "src": src}
+        with CandidateProcess(library, spec.fn_name) as candidate:
+            result = evaluate(candidate, spec.load_oracle(), np.ones(8), spec.rtol, spec.atol)
+    return {**result, "src": src}
+
+
+@app.function(image=rust_image, cpu=4, timeout=900)
+def duel_rust(spec_json: str, champion_src: str, challenger_srcs: list[str]) -> list[float]:
+    """Head to head in one container: each challenger's speed relative to the champion."""
+    import numpy as np
+
+    from evaluate import CandidateError, CandidateProcess, compare
+
+    spec = TargetSpec.from_json(spec_json)
+    gains = []
+    with tempfile.TemporaryDirectory() as work_dir:
+        champion_library, error = _build(spec, champion_src, f"{work_dir}/champion")
+        if error:
+            raise RuntimeError("champion no longer compiles: " + error)
+        for index, src in enumerate(challenger_srcs):
+            library, error = _build(spec, src, f"{work_dir}/{index}")
+            if error:
+                gains.append(0.0)
+                continue
+            try:
+                gains.append(compare(partial(CandidateProcess, champion_library, spec.fn_name),
+                                     partial(CandidateProcess, library, spec.fn_name),
+                                     spec.load_oracle(), np.ones(8), spec.rtol, spec.atol))
+            except CandidateError:
+                gains.append(0.0)
+    return gains
 
 
 N_PER_ROUND = int(os.environ.get("N_PER_ROUND", "10"))
 MAX_ROUNDS  = int(os.environ.get("MAX_ROUNDS", "5"))
+MAX_PARALLEL_LLM_CALLS = 10
+FINALISTS = 2  # fastest candidates per round that race the champion
+
+
+@dataclass(frozen=True)
+class Champion:
+    src: str
+    speedup: float = 1.0      # versus the Python reference
+    is_built: bool = False    # False until a port has passed every gate
+
+
+def starting_champion(spec: TargetSpec) -> Champion:
+    """Score the hand-written seed, so round 1 has to beat a real port and not just Python."""
+    if spec.seed_rust is None:
+        return Champion(spec.seed())  # generated placeholder: shown to the LLM, never built
+    result = score_rust.remote(spec.to_json(), spec.seed_rust)
+    if result["speedup"] > 0:
+        return Champion(spec.seed_rust, result["speedup"], is_built=True)
+    print(f"  seed not usable as champion: {result.get('verdict') or result.get('error')}")
+    return Champion(spec.seed_rust)
+
+
+def choose_champion(spec: TargetSpec, champion: Champion,
+                    results: list[dict]) -> tuple[Champion, int | None, dict[int, float]]:
+    """The champion after this round, the index in `results` of the newly crowned one, and
+    each finalist's gain over the old champion.
+
+    A single timing is noisy, so it only picks the finalists; the crown is decided by
+    racing them against the champion on the same machine.
+    """
+    from evaluate import best_challenger
+
+    eligible = [i for i, r in enumerate(results) if r["speedup"] > 0]
+    finalists = sorted(eligible, key=lambda i: results[i]["speedup"], reverse=True)[:FINALISTS]
+    if not finalists:
+        return champion, None, {}
+
+    if champion.is_built:
+        sources = [results[i]["src"] for i in finalists]
+        try:
+            gains = duel_rust.remote(spec.to_json(), champion.src, sources)
+        except Exception as error:  # noqa: BLE001 — a lost duel must not lose the run
+            print(f"  duel failed, keeping the champion: {error!r}")
+            return champion, None, {}
+        print("  head to head vs champion: " + ", ".join(f"{g:.2f}x" for g in gains))
+    else:
+        gains = [results[i]["speedup"] for i in finalists]  # the champion is Python itself
+
+    raced = dict(zip(finalists, gains))
+    best = best_challenger(gains)
+    if best is None:
+        return champion, None, raced
+    winner = finalists[best]
+    speedup = champion.speedup * gains[best] if champion.is_built else gains[best]
+    return Champion(results[winner]["src"], speedup, is_built=True), winner, raced
+
+
+def round_summary(round_n: int, champion: Champion, results: list[dict]) -> str:
+    """One journal entry for the next prompt, including why a candidate failed to build."""
+    correct = sum(1 for r in results if r["passed"])
+    entry = f"round {round_n}: best={champion.speedup:.2f}x, {correct}/{len(results)} correct\n"
+    failed = next((r["error"] for r in results if str(r.get("error")).startswith("compile:")), None)
+    return entry + (f"one candidate did not build. {failed}\n" if failed else "")
+
+
+def _propose(spec: TargetSpec, champion_src: str, history: str, temperature: float) -> dict:
+    """One LLM rewrite, made locally so credentials never reach a container."""
+    from propose import propose_rust
+
+    try:
+        return {"src": propose_rust(champion_src, history, temperature, spec), "error": None}
+    except Exception as e:  # noqa: BLE001 — one failed call must not sink the round
+        return {"src": "", "error": "llm: " + repr(e)}
+
+
+def run_round(spec: TargetSpec, champion_src: str, history: str) -> list[dict]:
+    """N parallel LLM rewrites (local), then N parallel build + score containers (Modal)."""
+    from propose import MODEL
+
+    temperatures = [0.4 + 0.5 * (i / N_PER_ROUND) for i in range(N_PER_ROUND)]
+    with ThreadPoolExecutor(MAX_PARALLEL_LLM_CALLS) as pool:
+        proposals = list(pool.map(lambda t: _propose(spec, champion_src, history, t), temperatures))
+
+    spec_json = spec.to_json()
+    jobs = [(spec_json, p["src"]) for p in proposals if p["src"]]
+    scores = iter(list(score_rust.starmap(jobs, return_exceptions=True)) if jobs else [])
+
+    results = []
+    for proposal, temperature in zip(proposals, temperatures):
+        score = next(scores) if proposal["src"] else proposal
+        if not isinstance(score, dict):  # the container itself failed
+            score = {"error": "worker: " + repr(score), "src": proposal["src"]}
+        results.append({"passed": False, "speedup": 0.0, **score,
+                        "model": MODEL, "temperature": temperature})
+    return results
 
 
 @app.local_entrypoint()
@@ -233,29 +325,25 @@ def evolve_rust():
     import debuglog
 
     spec = _load_spec()
-    spec_json = spec.to_json()
     print(f"=== RustForge swarm target: {spec.name} ===")
 
-    champion, best, history = spec.seed(), 1.0, ""
     debuglog.reset()
+    champion, history = starting_champion(spec), ""
+    print(f"  starting champion: {champion.speedup:.0f}x")
     for round_n in range(1, MAX_ROUNDS + 1):
-        champion_before = champion
-        args = [(spec_json, champion, history, 0.4 + 0.5 * (i / N_PER_ROUND)) for i in range(N_PER_ROUND)]
-        results = [r for r in try_one_rust.starmap(args, return_exceptions=True) if isinstance(r, dict)]
+        results = run_round(spec, champion.src, history)
 
         for idx, r in enumerate(results):
-            debuglog.log_attempt(round_n, idx, champion_before, r,
+            debuglog.log_attempt(round_n, idx, champion.src, r,
                                  model=r.get("model", "?"), temperature=r.get("temperature", 0.0))
 
-        survivors = [r for r in results if r["passed"]]
-        kept = False
-        if survivors:
-            top = max(survivors, key=lambda r: r["speedup"])
-            if top["speedup"] > best:
-                champion, best, kept = top["src"], top["speedup"], True
-                print(f"  round {round_n} winner ({best:.0f}x) — Rust change applied:")
-                debuglog.show_change(champion_before, champion)
-        history += f"round {round_n}: best={best:.2f}x, {len(survivors)}/{len(results)} correct\n"
-        debuglog.log_round(round_n, results, best, kept)
-
-    open(os.path.join(os.path.dirname(__file__), "champion_lib.rs"), "w").write(champion)
+        previous = champion
+        champion, winner, _ = choose_champion(spec, champion, results)
+        if winner is not None:
+            print(f"  round {round_n} winner ({champion.speedup:.0f}x) — Rust change applied:")
+            debuglog.show_change(previous.src, champion.src)
+        history += round_summary(round_n, champion, results)
+        debuglog.log_round(round_n, results, champion.speedup, winner is not None)
+        # Saved every round, so an interrupted run keeps its best port.
+        with open(os.path.join(os.path.dirname(__file__), "champion_lib.rs"), "w") as f:
+            f.write(champion.src)

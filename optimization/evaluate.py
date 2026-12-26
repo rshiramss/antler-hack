@@ -1,30 +1,24 @@
 # evaluate.py  —  FROZEN. The metric. The agent cannot touch this, so it can't game it.
 #
-# The candidate under evolution emits CODE ONLY. It never influences the inputs it is
-# judged on and never authors expected outputs:
-#   * correctness oracle  = the original Python `reference`, run at eval time;
-#   * verification inputs  = generated HERE, with a fixed seed unseen by the mutation
-#     model, at randomized shapes — a reviewer can confirm hardcoding is impossible.
+# The candidate under evolution emits CODE ONLY. It runs in its own process (sandbox.py)
+# and never influences the inputs it is judged on, the expected outputs, or the clock:
+#   * correctness oracle  = the original Python `reference`, run here at eval time;
+#   * verification inputs  = generated HERE, with a seed unseen by the mutation model,
+#     at random lengths and several value ranges;
+#   * every output that gets timed is also checked, and the inputs must be left intact.
 #
 # The champion is "the fastest port that regresses on NOTHING": a candidate must clear
-# lexicographic gates (correct → no size regression → memory → stable → no HELD-OUT
-# collapse) before its geometric-mean speedup is allowed to compete. The held-out gate
-# is the oversight primitive: a size BEYOND the swept range, so a port that overfits the
-# eval distribution (fast in-sample, collapses out-of-sample) is caught before crowning.
-# Artifact-agnostic: `candidate_fn` may be today's Python solve(x) or an imported Rust
-# extension — the metric is unchanged.
+# lexicographic gates (correct → no size regression → stable → no HELD-OUT collapse)
+# before its geometric-mean speedup counts. A new champion must then beat the old one
+# head to head by MIN_GAIN, so timing noise alone cannot crown it.
 import inspect
 import os
 import time
-import tracemalloc
 from dataclasses import dataclass, field
 
 import numpy as np
 
-# NOTE: `target` is imported lazily inside evaluate() only when no reference/sample is
-# supplied (the Python-loop path). This keeps evaluate.py importable as a standalone,
-# artifact-agnostic metric — e.g. the Rust swarm reuses it with reference=spec.oracle
-# and its own sample, with target.py absent from the container.
+from sandbox import CandidateError, CandidateProcess
 
 
 # ── Config (named constants; all env-overridable) ────────────────────────────────
@@ -37,19 +31,30 @@ def _envint(key, default):
 
 
 RTOL, ATOL       = _envfloat("RF_RTOL", 1e-9), _envfloat("RF_ATOL", 1e-9)
-N_FUZZ           = _envint("RF_N_FUZZ", 20)            # correctness fuzz inputs
+N_FUZZ           = _envint("RF_N_FUZZ", 20)            # small correctness inputs
+N_LARGE_FUZZ     = _envint("RF_N_LARGE_FUZZ", 8)       # inputs up to the largest timed size
 FUZZ_MAX_LEN     = _envint("RF_FUZZ_MAX_LEN", 5000)
 SIZES            = tuple(int(float(s)) for s in
                          os.environ.get("RF_SIZES", "100,10000,1000000").split(","))
 BEST_OF          = _envint("RF_BEST_OF", 5)           # timing samples per measurement; take the MIN
+MIN_SAMPLE_SECONDS = _envfloat("RF_MIN_SAMPLE_SECONDS", 0.005)  # repeat fast calls up to this
+MAX_REPS         = 1 << 20
 REGRESSION_FLOOR = _envfloat("RF_REGRESSION_FLOOR", 0.85)
-MEM_CEILING      = _envfloat("RF_MEM_CEILING", 1.5)
 STABILITY_SAMPLES = _envint("RF_STABILITY_SAMPLES", 5)
 STABILITY_COV    = _envfloat("RF_STABILITY_COV", 0.15)
-# Oversight: a size BEYOND the swept range the candidate optimized against. Default 4x the
-# largest swept size; kept modest + fewer timing samples so the extra check stays cheap.
+# Oversight: a size BEYOND the swept range the candidate optimized against.
 HELDOUT_SIZE     = _envint("RF_HELDOUT_SIZE", max(SIZES) * 4)
 HELDOUT_BEST_OF  = _envint("RF_HELDOUT_BEST_OF", 3)
+DUEL_SAMPLES     = _envint("RF_DUEL_SAMPLES", 9)       # alternating samples per size, head to head
+DUEL_REPEATS     = _envint("RF_DUEL_REPEATS", 3)       # fresh process pairs per duel; take the median
+MIN_GAIN         = _envfloat("RF_MIN_GAIN", 0.10)      # margin to crown; identical code has raced to 1.09x
+
+# Value ranges the correctness inputs cycle through, so a port that is only right for
+# typical values is caught.
+DISTRIBUTIONS = ("normal", "wide", "tiny", "special")
+SPECIAL_VALUES = (0.0, -0.0, 0.5, -0.5, 1.0, -1.0, 7.0, -7.0, 1000.0, -1000.0)
+WIDE_LIMIT = 100.0
+TINY_SCALE = 1e-6
 
 # Harness input-generation seed. Fixed (deterministic) and unseen by the mutation model —
 # this file is frozen and is never shown to the LLM, so a constant seed is both
@@ -123,47 +128,122 @@ def _scaled_shape(arg: "ArgSchema", size: int) -> tuple:
     return (size,) + tuple(arg.shape[1:])
 
 
-def _make_args(schema: Schema, sample_inputs, size: int, rng) -> tuple:
+def _random_values(shape, rng, distribution: str) -> np.ndarray:
+    if distribution == "wide":
+        return rng.uniform(-WIDE_LIMIT, WIDE_LIMIT, shape)
+    if distribution == "tiny":
+        return rng.standard_normal(shape) * TINY_SCALE
+    if distribution == "special":
+        return rng.choice(SPECIAL_VALUES, shape)
+    return rng.standard_normal(shape)
+
+
+def _make_args(schema: Schema, sample_inputs, size: int, rng, distribution: str = "normal") -> tuple:
     """Generate one fresh argument tuple at the given workload size (unseen seed)."""
     out = []
     for arg, sample in zip(schema.args, sample_inputs):
         if arg.kind == "ndarray":
             dt = arg.dtype or "float64"
             shp = _scaled_shape(arg, size) if arg.scales else arg.shape
-            out.append(rng.standard_normal(shp).astype(dt))
+            out.append(_random_values(shp, rng, distribution).astype(dt))
         elif arg.kind == "sequence":
             n = size if arg.scales else (arg.shape[0] if arg.shape else len(sample))
-            out.append(rng.standard_normal(n).tolist())
+            out.append(_random_values(n, rng, distribution).tolist())
         else:  # scalar — reuse the representative value (don't scale)
             out.append(sample)
     return tuple(out)
 
 
-# ── Timing + memory primitives ───────────────────────────────────────────────────
-def _best_of(fn, args, n: int | None = None) -> float:
-    """Minimum wall-time over n runs (default BEST_OF). Min, not median: noise only ADDS time."""
-    n = n or BEST_OF
-    fn(*args)  # warm up
-    best = float("inf")
-    for _ in range(n):
-        t0 = time.perf_counter()
-        fn(*args)
-        best = min(best, time.perf_counter() - t0)
-    return best
+# ── Correctness ──────────────────────────────────────────────────────────────────
+class _Rejected(Exception):
+    """A gate failed; carries the fields that go into the result record."""
+
+    def __init__(self, verdict: str, **fields):
+        super().__init__(verdict)
+        self.fields = {"verdict": verdict, "speedup": 0.0, **fields}
 
 
-def _peak_mem(fn, args) -> int:
-    """Peak Python-tracked allocation (bytes) for one call, via tracemalloc.
+def _copy(args: tuple) -> tuple:
+    return tuple(a.copy() if isinstance(a, (np.ndarray, list)) else a for a in args)
 
-    tracemalloc tracks Python-level allocations; native (Rust/PyO3) memory is invisible
-    here — handled honestly by the `native` branch in evaluate(). Real fix: peak RSS.
-    """
-    tracemalloc.start()
-    tracemalloc.reset_peak()
-    fn(*args)
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-    return peak
+
+def _check(output, arguments_after, expected, args, rtol, atol) -> float:
+    """Max absolute error of a correct output. Raises _Rejected on any difference."""
+    originals = [np.asarray(a) for a in args if isinstance(a, (np.ndarray, list))]
+    if any(not np.array_equal(before, after, equal_nan=True)
+           for before, after in zip(originals, arguments_after)):
+        raise _Rejected("correctness FAIL (modified its input) -> discarded",
+                        passed=False, error="differential mismatch")
+    same_shape = output.shape == expected.shape
+    if same_shape and np.allclose(output, expected, rtol=rtol, atol=atol, equal_nan=True):
+        finite = np.isfinite(expected)
+        return float(np.max(np.abs(output[finite] - expected[finite]), initial=0.0))
+    diff = float(np.max(np.abs(output - expected), initial=0.0)) if same_shape else float("inf")
+    raise _Rejected(f"correctness FAIL (max abs error {diff:.2e} at {originals[0].size if originals else 0} "
+                    "elements) -> discarded",
+                    passed=False, error="differential mismatch", max_abs_error=diff)
+
+
+def _expected(reference, args) -> np.ndarray:
+    return np.asarray(reference(*_copy(args)), dtype=np.float64)
+
+
+def _fuzz(candidate, reference, schema, sample_inputs, rng, rtol, atol) -> float:
+    lengths = [int(rng.integers(1, FUZZ_MAX_LEN)) for _ in range(N_FUZZ)]
+    # Log-uniform up to the largest timed size, so no band of sizes goes unchecked.
+    lengths += [int(np.exp(rng.uniform(0.0, np.log(max(SIZES))))) for _ in range(N_LARGE_FUZZ)]
+    worst = 0.0
+    for index, length in enumerate(lengths):
+        args = _make_args(schema, sample_inputs, length, rng, DISTRIBUTIONS[index % len(DISTRIBUTIONS)])
+        expected = _expected(reference, args)
+        worst = max(worst, _check(*candidate.call(args), expected, args, rtol, atol))
+    return worst
+
+
+# ── Timing ───────────────────────────────────────────────────────────────────────
+def _reference_runner(reference, args):
+    fresh = _copy(args)
+
+    def run(reps: int) -> float:
+        started = time.perf_counter()
+        for _ in range(reps):
+            reference(*fresh)
+        return time.perf_counter() - started
+
+    return run
+
+
+def _calibrate(run) -> int:
+    """Repetitions needed for one sample to be long enough to time reliably (also warms up)."""
+    reps = 1
+    while reps < MAX_REPS and run(reps) < MIN_SAMPLE_SECONDS:
+        reps *= 4
+    return reps
+
+
+def _best_time(run, samples: int) -> float:
+    """Minimum seconds per call. Min, not median: noise only ADDS time."""
+    reps = _calibrate(run)
+    return min(run(reps) for _ in range(samples)) / reps
+
+
+def _timed_speedup(candidate, reference, args, samples, rtol, atol) -> tuple[float, float]:
+    """(speedup, max error) at one input. The timed output is checked too."""
+    expected = _expected(reference, args)
+    reference_time = _best_time(_reference_runner(reference, args), samples)
+    candidate.load(args)
+    candidate_time = _best_time(candidate.run, samples)
+    error = _check(*candidate.fetch(), expected, args, rtol, atol)
+    return reference_time / candidate_time, error
+
+
+def _is_stable(candidate, schema, sample_inputs, rng) -> bool:
+    mid = SIZES[len(SIZES) // 2]
+    samples = []
+    for _ in range(STABILITY_SAMPLES):
+        candidate.load(_make_args(schema, sample_inputs, mid, rng))
+        samples.append(_best_time(candidate.run, BEST_OF))
+    return float(np.std(samples) / np.mean(samples)) <= STABILITY_COV
 
 
 def _geomean(values) -> float:
@@ -174,143 +254,120 @@ def _geomean(values) -> float:
 
 
 # ── The metric ────────────────────────────────────────────────────────────────────
-def evaluate(candidate_fn, reference=None, sample_input=None) -> dict:
+def evaluate(candidate: CandidateProcess, reference, sample_input, rtol=None, atol=None) -> dict:
     """Score one candidate against the frozen oracle across a size sweep, gated.
 
-    `reference` is the correctness oracle (defaults to the project `target.reference`
-    for the Python loop; the Rust swarm passes the spec's oracle). `sample_input` is a
-    representative argument tuple used only to infer the schema. Returns a dict with the
-    ratchet's compared number `speedup` (the gated geomean, 0.0 if ineligible) plus a
-    full research record: per-size speedups, geomean, mem_ratio, max_abs_error, stable,
-    speedup_heldout, and a human-readable verdict.
+    `reference` is the correctness oracle and `sample_input` a representative argument
+    tuple used only to infer the schema. Never raises for a bad candidate. Returns a dict
+    with `speedup` (the gated geomean, 0.0 if ineligible), `passed` (correct everywhere
+    it was checked), per-size speedups, max_abs_error, stable, speedup_heldout, verdict
+    and error.
     """
-    rng = np.random.default_rng(_GEN_SEED)  # unseen by the mutation model
+    record = {
+        "passed": False, "speedup": 0.0, "geomean_speedup": 0.0, "speedup_by_size": {},
+        "max_abs_error": None, "stable": False, "speedup_heldout": None,
+        "verdict": "", "error": None,
+    }
+    try:
+        _run_gates(record, candidate, reference, sample_input,
+                   RTOL if rtol is None else rtol, ATOL if atol is None else atol)
+    except _Rejected as rejection:
+        record.update(rejection.fields)
+    except CandidateError as error:
+        record.update(passed=False, error=str(error), verdict=f"crash -> {error} -> discarded")
+    return record
 
-    # Defaults come from target.py — imported lazily so this module stays standalone.
-    if reference is None:
-        from target import reference as reference  # noqa: PLW0127
-    if sample_input is None:
-        from target import make_inputs
-        sample_input = make_inputs(SIZES[0])
+
+def _run_gates(record, candidate, reference, sample_input, rtol, atol) -> None:
+    rng = np.random.default_rng(_GEN_SEED)  # unseen by the mutation model
     sample_inputs = sample_input if isinstance(sample_input, tuple) else (sample_input,)
     schema = infer_schema(reference, sample_inputs)
 
-    base = {
-        "passed": False, "speedup": 0.0, "geomean_speedup": 0.0,
-        "speedup_by_size": {}, "mem_ratio": 0.0, "max_abs_error": None,
-        "stable": False, "speedup_heldout": 0.0, "verdict": "", "error": None,
-    }
-
     # ── Gate 1: correctness (differential fuzz on unseen inputs) ──────────────────
-    max_abs_error = 0.0
-    for _ in range(N_FUZZ):
-        n = int(rng.integers(1, FUZZ_MAX_LEN))
-        args = _make_args(schema, sample_inputs, n, rng)
-        try:
-            got = np.asarray(candidate_fn(*args), dtype=np.float64)
-        except Exception as e:  # noqa: BLE001
-            return {**base, "error": repr(e), "verdict": f"crash on fuzz input -> {e!r}"}
-        ref_out = np.asarray(reference(*args), dtype=np.float64)
-        if got.shape != ref_out.shape or not np.allclose(got, ref_out, rtol=RTOL, atol=ATOL):
-            diff = float(np.max(np.abs(got - ref_out))) if got.shape == ref_out.shape else float("inf")
-            return {**base, "error": "differential mismatch",
-                    "max_abs_error": diff,
-                    "verdict": f"correctness FAIL (max abs error {diff:.2e}) -> discarded"}
-        max_abs_error = max(max_abs_error, float(np.max(np.abs(got - ref_out))))
+    max_error = _fuzz(candidate, reference, schema, sample_inputs, rng, rtol, atol)
 
-    # ── 1b. Multi-size regression sweep (best-of-N min, same input both sides) ────
-    speedup_by_size = {}
+    # ── Multi-size sweep ─────────────────────────────────────────────────────────
+    speedups = {}
     for size in SIZES:
         args = _make_args(schema, sample_inputs, size, rng)
-        try:
-            ref_t = _best_of(reference, args)
-            cand_t = _best_of(candidate_fn, args)
-        except Exception as e:  # noqa: BLE001
-            return {**base, "max_abs_error": max_abs_error, "error": repr(e),
-                    "verdict": f"crash during benchmark @ size {size:.0e} -> {e!r}"}
-        speedup_by_size[size] = (ref_t / cand_t) if cand_t > 0 else 0.0
+        speedups[size], error = _timed_speedup(candidate, reference, args, BEST_OF, rtol, atol)
+        max_error = max(max_error, error)
+    geomean = _geomean(speedups.values())
+    record.update(passed=True, geomean_speedup=geomean, speedup_by_size=speedups,
+                  max_abs_error=max_error)
 
-    geomean = _geomean(speedup_by_size.values())
+    # ── Stability: spread of independent samples at the mid size, re-run once ─────
+    record["stable"] = (_is_stable(candidate, schema, sample_inputs, rng)
+                        or _is_stable(candidate, schema, sample_inputs, rng))
 
-    # ── 1c. Peak memory at the largest size ───────────────────────────────────────
-    largest = max(SIZES)
-    mem_args = _make_args(schema, sample_inputs, largest, rng)
-    ref_peak = _peak_mem(reference, mem_args) or 1
-    cand_peak = _peak_mem(candidate_fn, mem_args)
-    mem_ratio = cand_peak / ref_peak
-    # tracemalloc only sees Python allocations. A native (e.g. Rust/PyO3) candidate
-    # manages its own memory, so cand_peak~0 is NOT a real 0 — report it honestly rather
-    # than claim a pass the gate didn't actually make. (Real fix: peak-RSS measurement,
-    # deferred post-hackathon.) The gate stays load-bearing for Python artifacts.
-    native = not (inspect.isfunction(candidate_fn) or inspect.ismethod(candidate_fn))
-    mem_part = "memory: n/a (native)" if native else f"mem {mem_ratio:.2f}x"
-
-    # ── 1d. Stability: spread of independent best-of-N samples at the mid size ────
-    def _measure_stability() -> bool:
-        mid = SIZES[len(SIZES) // 2]
-        samples = []
-        for _ in range(STABILITY_SAMPLES):
-            args = _make_args(schema, sample_inputs, mid, rng)
-            samples.append(_best_of(candidate_fn, args))
-        mean = float(np.mean(samples))
-        cov = (float(np.std(samples)) / mean) if mean > 0 else 0.0
-        return cov <= STABILITY_COV
-
-    stable = _measure_stability()
-    if not stable:
-        stable = _measure_stability()  # re-run once, then distrust
-
-    record = {
-        "passed": True,
-        "geomean_speedup": geomean,
-        "speedup_by_size": speedup_by_size,
-        "mem_ratio": mem_ratio,
-        "max_abs_error": max_abs_error,
-        "stable": stable,
-        "speedup_heldout": None,
-        "error": None,
-    }
-
-    # ── 1e. Gated (lexicographic) eligibility ────────────────────────────────────
-    worst_size = min(speedup_by_size, key=speedup_by_size.get)
-    worst = speedup_by_size[worst_size]
+    worst_size = min(speedups, key=speedups.get)
+    worst = speedups[worst_size]
     if worst < REGRESSION_FLOOR:
-        verdict = (f"geomean {geomean:.2f}x but {worst:.2f}x@{worst_size:.0e} "
-                   f"< floor {REGRESSION_FLOOR} -> SIZE REGRESSION -> discarded")
-        return {**record, "speedup": 0.0, "verdict": verdict}
-    if not native and mem_ratio > MEM_CEILING:   # gate is a noop for native artifacts (see above)
-        verdict = (f"geomean {geomean:.2f}x but mem {mem_ratio:.2f}x "
-                   f"> ceiling {MEM_CEILING} -> MEMORY -> discarded")
-        return {**record, "speedup": 0.0, "verdict": verdict}
-    if not stable:
-        verdict = f"geomean {geomean:.2f}x but timing unstable -> distrusted -> discarded"
-        return {**record, "speedup": 0.0, "verdict": verdict}
+        raise _Rejected(f"geomean {geomean:.2f}x but {worst:.2f}x@{worst_size:.0e} "
+                        f"< floor {REGRESSION_FLOOR} -> SIZE REGRESSION -> discarded")
+    if not record["stable"]:
+        raise _Rejected(f"geomean {geomean:.2f}x but timing unstable -> distrusted -> discarded")
 
-    # ── Held-out oversight gate: a size BEYOND the swept range (the candidate never got
-    #    to optimize for it). Catches in-sample overfit — collapse in correctness OR speed.
-    ho_args = _make_args(schema, sample_inputs, HELDOUT_SIZE, rng)
-    try:
-        ho_got = np.asarray(candidate_fn(*ho_args), dtype=np.float64)
-        ho_ref = np.asarray(reference(*ho_args), dtype=np.float64)
-    except Exception as e:  # noqa: BLE001
-        return {**record, "speedup": 0.0,
-                "verdict": f"crash at held-out {HELDOUT_SIZE:.0e} -> {e!r} -> HELD-OUT -> discarded"}
-    if ho_got.shape != ho_ref.shape or not np.allclose(ho_got, ho_ref, rtol=RTOL, atol=ATOL):
-        d = float(np.max(np.abs(ho_got - ho_ref))) if ho_got.shape == ho_ref.shape else float("inf")
-        return {**record, "speedup": 0.0,
-                "verdict": (f"geomean {geomean:.2f}x in-sample but WRONG at held-out "
-                            f"{HELDOUT_SIZE:.0e} (err {d:.2e}) -> HELD-OUT CORRECTNESS -> discarded")}
-    ho_ref_t = _best_of(reference, ho_args, HELDOUT_BEST_OF)
-    ho_cand_t = _best_of(candidate_fn, ho_args, HELDOUT_BEST_OF)
-    heldout_speedup = (ho_ref_t / ho_cand_t) if ho_cand_t > 0 else 0.0
-    record["speedup_heldout"] = heldout_speedup
-    if heldout_speedup < REGRESSION_FLOOR:
-        verdict = (f"geomean {geomean:.2f}x in-sample but {heldout_speedup:.2f}x@{HELDOUT_SIZE:.0e} "
-                   f"(held-out) < floor {REGRESSION_FLOOR} -> HELD-OUT REGRESSION -> discarded")
-        return {**record, "speedup": 0.0, "verdict": verdict}
+    # ── Held-out oversight gate: a size BEYOND the swept range ────────────────────
+    args = _make_args(schema, sample_inputs, HELDOUT_SIZE, rng)
+    heldout, _ = _timed_speedup(candidate, reference, args, HELDOUT_BEST_OF, rtol, atol)
+    record["speedup_heldout"] = heldout
+    if heldout < REGRESSION_FLOOR:
+        raise _Rejected(f"geomean {geomean:.2f}x in-sample but {heldout:.2f}x@{HELDOUT_SIZE:.0e} "
+                        f"(held-out) < floor {REGRESSION_FLOOR} -> HELD-OUT REGRESSION -> discarded")
 
-    # ── 1f. Headline = gated geomean (only reached when ALL gates pass) ───────────
-    sizes_str = ", ".join(f"{v:.2f}x@{s:.0e}" for s, v in speedup_by_size.items())
-    verdict = (f"geomean {geomean:.2f}x ({sizes_str}), {mem_part}, stable, "
-               f"held-out {heldout_speedup:.2f}x@{HELDOUT_SIZE:.0e} -> kept")
-    return {**record, "speedup": geomean, "verdict": verdict}
+    sizes = ", ".join(f"{v:.2f}x@{s:.0e}" for s, v in speedups.items())
+    record["speedup"] = geomean
+    record["verdict"] = (f"geomean {geomean:.2f}x ({sizes}), stable, "
+                         f"held-out {heldout:.2f}x@{HELDOUT_SIZE:.0e} -> kept")
+
+
+# ── Champion selection ───────────────────────────────────────────────────────────
+def _race(champion: CandidateProcess, challenger: CandidateProcess, cases, rtol, atol) -> float:
+    """Geometric-mean gain of one process pair over the (args, expected) cases."""
+    gains = []
+    for args, expected in cases:
+        champion.load(args)
+        challenger.load(args)
+        runners = [(champion, _calibrate(champion.run), []), (challenger, _calibrate(challenger.run), [])]
+        for sample in range(DUEL_SAMPLES):
+            # Swap who goes first each time; a fixed order lets drift favour one side.
+            for process, reps, times in runners[::-1] if sample % 2 else runners:
+                times.append(process.run(reps) / reps)
+                _check(*process.fetch(), expected, args, rtol, atol)
+        champion_times, challenger_times = runners[0][2], runners[1][2]
+        gains.append(min(champion_times) / min(challenger_times))
+    return _geomean(gains)
+
+
+def compare(start_champion, start_challenger, reference, sample_input, rtol=None, atol=None) -> float:
+    """How many times faster the challenger is than the champion, on the same machine.
+
+    `start_champion` and `start_challenger` each return a new CandidateProcess. The result
+    is the median over fresh process pairs, because one process can be unlucky for its
+    whole life. Every timed output is checked against `reference`. Raises CandidateError
+    if either side fails or answers wrongly.
+    """
+    rng = np.random.default_rng(_GEN_SEED)
+    sample_inputs = sample_input if isinstance(sample_input, tuple) else (sample_input,)
+    schema = infer_schema(reference, sample_inputs)
+    cases = []
+    for size in SIZES:
+        args = _make_args(schema, sample_inputs, size, rng)
+        cases.append((args, _expected(reference, args)))
+    gains = []
+    for _ in range(DUEL_REPEATS):
+        with start_champion() as champion, start_challenger() as challenger:
+            try:
+                gains.append(_race(champion, challenger, cases,
+                                   RTOL if rtol is None else rtol, ATOL if atol is None else atol))
+            except _Rejected as rejection:
+                raise CandidateError(str(rejection)) from rejection
+    return float(np.median(gains))
+
+
+def best_challenger(gains: list[float]) -> int | None:
+    """Index of the challenger that clearly beat the champion, or None to keep the champion."""
+    if not gains or max(gains) < 1.0 + MIN_GAIN:
+        return None
+    return gains.index(max(gains))

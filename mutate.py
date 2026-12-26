@@ -6,7 +6,14 @@ pipeline at any TargetSpec and this writes the matching src/lib.rs.
 """
 import os
 
+from dotenv import load_dotenv
+
+from optimization import claude_code
 from target_spec import TargetSpec
+
+load_dotenv()
+_DEFAULT_MODEL = "gpt-4o-mini"
+_MODEL = os.environ.get("OPT_MODEL", "")
 
 _SYSTEM_PROMPT = (
     "You are a Rust expert. Your job is to port a Python function to Rust using PyO3. "
@@ -30,6 +37,12 @@ def _load_openai_key() -> str:
                     if val.startswith("sk-"):
                         return val
     raise RuntimeError("No valid OpenAI key found (OPENAI_KEY in env or .env)")
+
+
+def check_credentials() -> None:
+    """Raise RuntimeError if the selected model needs an API key and none is configured."""
+    if not claude_code.is_claude_code(_MODEL):
+        _load_openai_key()
 
 
 def build_prompt(spec: TargetSpec, parent_rust: str, compiler_error: str | None) -> str:
@@ -96,17 +109,20 @@ Return ONLY the complete src/lib.rs. No markdown fences, no text outside the Rus
 
 
 def mutate(parent_rust: str, spec: TargetSpec, compiler_error: str | None) -> str:
-    """Call gpt-4o-mini to produce a Rust port of `spec`.
+    """Ask Claude Code (OPT_MODEL=claude-code) or gpt-4o-mini for a Rust port of `spec`.
 
     Returns a raw Rust string (complete src/lib.rs contents).
     """
+    user_content = build_prompt(spec, parent_rust, compiler_error)
+    if claude_code.is_claude_code(_MODEL):
+        return _strip_fences(claude_code.complete(_MODEL, _SYSTEM_PROMPT, user_content))
+
     import litellm
 
     api_key = _load_openai_key()
-    user_content = build_prompt(spec, parent_rust, compiler_error)
 
     response = litellm.completion(
-        model="gpt-4o-mini",
+        model=_DEFAULT_MODEL,
         api_key=api_key,
         api_base="https://api.openai.com/v1",  # explicit: bypass any OPENAI_BASE_URL override
         messages=[
@@ -114,8 +130,12 @@ def mutate(parent_rust: str, spec: TargetSpec, compiler_error: str | None) -> st
             {"role": "user", "content": user_content},
         ],
     )
-    raw = response.choices[0].message.content.strip()
-    # Strip any markdown fences the model may have added despite instructions
+    return _strip_fences(response.choices[0].message.content)
+
+
+def _strip_fences(text: str) -> str:
+    """Drop markdown fences the model may have added despite instructions."""
+    raw = text.strip()
     if raw.startswith("```"):
         lines = raw.splitlines()
         raw = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])

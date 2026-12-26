@@ -1,7 +1,7 @@
 """Stage 2 runner: thin end-to-end slice, driven by a TargetSpec.
 
 Flow:
-  1. Check OPENAI_API_KEY
+  1. Check LLM credentials
   2. Build the naive Rust seed for the spec (call-through-GIL, always correct)
   3. Smoke-test the naive seed against the spec's oracle
   4. Call try_one_port (LLM mutate → build → verify → benchmark)
@@ -32,6 +32,7 @@ def _maturin_build(lib_rs: str) -> tuple[bool, str]:
         f.write(lib_rs)
     venv_bin = os.path.join(PROJECT_ROOT, ".venv", "bin")
     env = os.environ.copy()
+    env.pop("CONDA_PREFIX", None)  # maturin refuses to run with both conda and a venv active
     env["PATH"] = f"{venv_bin}:{os.path.expanduser('~/.cargo/bin')}:{env.get('PATH', '')}"
     env["VIRTUAL_ENV"] = os.path.join(PROJECT_ROOT, ".venv")
     proc = subprocess.run(
@@ -86,9 +87,9 @@ def main():
     print(f"=== Target: {spec.name} ===")
 
     # ── Preflight ────────────────────────────────────────────────────────────
-    from mutate import _load_openai_key
+    from mutate import check_credentials
     try:
-        _load_openai_key()
+        check_credentials()
     except RuntimeError as e:
         print(f"ERROR: {e}")
         sys.exit(1)
@@ -107,6 +108,7 @@ def main():
     venv_python = os.path.join(PROJECT_ROOT, ".venv", "bin", "python")
     venv_bin = os.path.join(PROJECT_ROOT, ".venv", "bin")
     env = os.environ.copy()
+    env.pop("CONDA_PREFIX", None)  # maturin refuses to run with both conda and a venv active
     env["PATH"] = f"{venv_bin}:{os.path.expanduser('~/.cargo/bin')}:{env.get('PATH', '')}"
     env["VIRTUAL_ENV"] = os.path.join(PROJECT_ROOT, ".venv")
 

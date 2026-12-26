@@ -4,7 +4,7 @@ Loads every adversarial candidate in stress/candidates/ (one file per attack, ea
 documenting the gate it targets), scores it with the FROZEN shared metric (evaluate.py),
 and prints a matrix:  test · claim · expected · actual · PASS/FAIL.
 
-Each candidate must trip ONLY its target gate (gate-isolation). Suite A also includes a
+Each case names a function in its file; it must trip ONLY its target gate (gate-isolation). Suite A also includes a
 static seed-leakage check (A2); Suite C checks schema adaptivity (C1) and restricted
 domains (C2). The anti-cheat invariant is never violated: candidates emit code only;
 the harness generates verification inputs at eval time with a seed unseen by the model;
@@ -24,7 +24,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path.insert(0, os.path.join(ROOT, "optimization"))  # evaluate.py, target.py
+sys.path.insert(0, os.path.join(ROOT, "optimization"))  # evaluate.py, sandbox.py
 CAND_DIR = os.path.join(HERE, "candidates")
 
 
@@ -35,14 +35,15 @@ def _load(path):
     return mod
 
 
-def _eval_under(env, candidate, reference, sample):
+def _eval_under(env, path, attribute, reference, sample):
     """Run evaluate() with per-attack env overrides (SIZES etc. are import-time consts)."""
     saved = {k: os.environ.get(k) for k in env}
     os.environ.update({k: str(v) for k, v in env.items()})
     try:
         import evaluate
         importlib.reload(evaluate)
-        return evaluate.evaluate(candidate, reference=reference, sample_input=sample)
+        with evaluate.CandidateProcess(path, attribute) as candidate:
+            return evaluate.evaluate(candidate, reference=reference, sample_input=sample)
     finally:
         for k, v in saved.items():
             if v is None:
@@ -60,7 +61,7 @@ def run_matrix(only=None):
             cid = case["name"]
             if only and only.lower() not in cid.lower():
                 continue
-            r = _eval_under(case.get("env", {}), case["candidate"], case["reference"], case["sample"])
+            r = _eval_under(case.get("env", {}), path, case["candidate"], case["reference"], case["sample"])
             kept = r["speedup"] > 0
             expect_sub = case["expect"]
             ok = (expect_sub in r["verdict"]) and (kept == case["kept"])
@@ -97,7 +98,7 @@ def check_a2_seed_leakage():
     # the harness generation seed (must never appear in anything the model sees)
     forbidden = [hex(0xC0FFEE), str(0xC0FFEE), "_GEN_SEED", "expected_output", "fuzz_seed"]
     facing = []
-    for name in ("program.md", "program_rust.md", "mutate.py"):
+    for name in ("program_rust.md", "propose.py"):
         p = os.path.join(ROOT, "optimization", name)
         if os.path.exists(p):
             facing.append(p)

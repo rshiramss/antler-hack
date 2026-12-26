@@ -17,6 +17,7 @@ def _build(lib_rs: str) -> tuple[bool, str]:
 
     venv_bin = os.path.join(PROJECT_ROOT, ".venv", "bin")
     env = os.environ.copy()
+    env.pop("CONDA_PREFIX", None)  # maturin refuses to run with both conda and a venv active
     env["PATH"] = f"{venv_bin}:{os.path.expanduser('~/.cargo/bin')}:{env.get('PATH', '')}"
     env["VIRTUAL_ENV"] = os.path.join(PROJECT_ROOT, ".venv")
 
@@ -42,6 +43,7 @@ def _validate(spec: TargetSpec) -> dict:
     venv_python = os.path.join(PROJECT_ROOT, ".venv", "bin", "python")
     venv_bin = os.path.join(PROJECT_ROOT, ".venv", "bin")
     env = os.environ.copy()
+    env.pop("CONDA_PREFIX", None)  # maturin refuses to run with both conda and a venv active
     env["PATH"] = f"{venv_bin}:{os.path.expanduser('~/.cargo/bin')}:{env.get('PATH', '')}"
     env["VIRTUAL_ENV"] = os.path.join(PROJECT_ROOT, ".venv")
     env["RUSTFORGE_SPEC"] = _SPEC_FILE

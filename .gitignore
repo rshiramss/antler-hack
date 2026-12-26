@@ -31,13 +31,6 @@
 .claude/
 
 # Optimization run outputs
-optimization/results.tsv
-optimization/champion.py
-optimization/debug.jsonl
-
-# Loop outputs (untracked, like autoresearch)
-results.tsv
-champion.py
 debug.jsonl
 
 # Rust build artifacts (PyO3/maturin) — never commit

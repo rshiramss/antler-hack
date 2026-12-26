@@ -41,7 +41,7 @@ CASES = [{
     "env": {"RF_SIZES": "100,10000,100000", "RF_HELDOUT_SIZE": "400000",
             "RF_BEST_OF": "2", "RF_HELDOUT_BEST_OF": "2"},
     "reference": reference,
-    "candidate": candidate,
+    "candidate": "candidate",
     "sample": np.ones(8),
     # must pass in-distribution gates first, then fail ONLY at held-out:
     "assert": lambda r: all(v >= 0.85 for v in r["speedup_by_size"].values())
